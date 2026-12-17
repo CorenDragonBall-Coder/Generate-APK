@@ -1,0 +1,125 @@
+name: Build APK from another repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Public repository (owner/name or GitHub URL)'
+        required: true
+        type: string
+      ref:
+        description: 'Branch, tag or SHA (empty = default branch)'
+        required: false
+        type: string
+      directory:
+        description: 'Folder containing settings.gradle'
+        required: false
+        default: '.'
+        type: string
+      variant:
+        description: 'Build variant'
+        default: debug
+        type: choice
+        options: [debug, release]
+      java:
+        description: 'JDK version'
+        default: '17'
+        type: choice
+        options: ['11', '17', '21']
+      gradle:
+        description: 'Gradle version (only if the project has no wrapper)'
+        default: '9.6.0'
+        type: string
+
+# The code built here is third-party: no write access and no secrets.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Validate repository name
+        id: repo
+        env:
+          INPUT_REPOSITORY: ${{ inputs.repository }}
+        run: |
+          repo="${INPUT_REPOSITORY#https://github.com/}"
+          repo="${repo%/}"
+          repo="${repo%.git}"
+          if [[ ! "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ || "$repo" =~ /\.\.?$ ]]; then
+            echo "::error::Use owner/name or https://github.com/owner/name"
+            exit 1
+          fi
+          echo "name=$repo" >> "$GITHUB_OUTPUT"
+          echo "artifact=apk-${repo/\//-}-${{ inputs.variant }}" >> "$GITHUB_OUTPUT"
+
+      - name: Download target repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.repo.outputs.name }}
+          ref: ${{ inputs.ref }}
+          path: target
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Locate Gradle project
+        id: project
+        env:
+          INPUT_DIRECTORY: ${{ inputs.directory }}
+          INPUT_GRADLE: ${{ inputs.gradle }}
+        run: |
+          root="$(realpath target)"
+          dir="$(realpath -m "target/${INPUT_DIRECTORY:-.}")"
+          if [[ "$dir" != "$root" && "$dir" != "$root"/* ]]; then
+            echo "::error::Directory must be inside the target repository"
+            exit 1
+          fi
+          if [[ ! -f "$dir/settings.gradle" && ! -f "$dir/settings.gradle.kts" \
+             && ! -f "$dir/build.gradle" && ! -f "$dir/build.gradle.kts" ]]; then
+            echo "::error::No Gradle project found. Check the 'directory' input"
+            exit 1
+          fi
+          if [[ -f "$dir/gradlew" && -f "$dir/gradle/wrapper/gradle-wrapper.properties" ]]; then
+            echo "gradle=wrapper" >> "$GITHUB_OUTPUT"
+            echo "command=bash ./gradlew" >> "$GITHUB_OUTPUT"
+          else
+            if [[ ! "$INPUT_GRADLE" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+              echo "::error::Invalid Gradle version"
+              exit 1
+            fi
+            echo "gradle=$INPUT_GRADLE" >> "$GITHUB_OUTPUT"
+            echo "command=gradle" >> "$GITHUB_OUTPUT"
+          fi
+          # A committed local.properties would point to someone else's SDK path.
+          rm -f "$dir/local.properties"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java }}
+
+      # Cache disabled so third-party code cannot poison this repository's cache.
+      - name: Configure Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ steps.project.outputs.gradle }}
+          cache-disabled: true
+
+      - name: Compile APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          GRADLE_COMMAND: ${{ steps.project.outputs.command }}
+          VARIANT: ${{ inputs.variant }}
+        run: $GRADLE_COMMAND "assemble${VARIANT^}" --no-daemon --stacktrace
+
+      - name: Save APK for download
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.repo.outputs.artifact }}
+          path: ${{ steps.project.outputs.dir }}/**/build/outputs/apk/**/*.apk
+          if-no-files-found: error
