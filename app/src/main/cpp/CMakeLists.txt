@@ -1,12 +1,17 @@
 cmake_minimum_required(VERSION 3.22.1)
-project("native-lib")
+project(native-lib LANGUAGES C CXX)
 
-add_library(native-lib SHARED
-    main.cpp)
+# Cola nativa do NDK: fornece ANativeActivity_onCreate e chama android_main().
+set(GLUE_DIR ${ANDROID_NDK}/sources/android/native_app_glue)
+add_library(native_app_glue STATIC ${GLUE_DIR}/android_native_app_glue.c)
+target_include_directories(native_app_glue PUBLIC ${GLUE_DIR})
 
-find_library(log-lib log)
+add_library(native-lib SHARED main.cpp)
 
-target_link_libraries(native-lib
+# Impede o linker de descartar o ponto de entrada usado pelo Android.
+target_link_options(native-lib PRIVATE "-Wl,-u,ANativeActivity_onCreate")
+
+target_link_libraries(native-lib PRIVATE
+    native_app_glue
     android
-    ${log-lib})
-    
+    log)
